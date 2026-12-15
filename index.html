@@ -74,7 +74,7 @@ body {
   font-family: 'Geist', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   font-size: 15px; line-height: 1.4; font-weight: 400;
   -webkit-font-smoothing: antialiased; overscroll-behavior: none;
-  display: grid; grid-template-rows: auto 1fr auto; height: 100dvh; overflow: hidden;
+  display: grid; grid-template-rows: auto 1fr auto; grid-template-columns: minmax(0, 1fr); height: 100dvh; overflow: hidden;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
@@ -272,11 +272,11 @@ main { position: relative; overflow: hidden; }
 .empty .actions { display: flex; flex-direction: column; gap: 6px; align-items: center; }
 
 /* ---------- Nawyki ---------- */
-.habit { display: flex; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); align-items: flex-start; }
-.habit:last-child { border-bottom: 0; }
-.habit .grow { flex: 1; min-width: 0; }
-.habit .t { font-size: 16px; font-weight: 500; display: block; text-align: left; width: 100%; }
-.habit .m { font-size: 13px; color: var(--muted); }
+.hrow { display: flex; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); align-items: flex-start; }
+.hrow:last-child { border-bottom: 0; }
+.hrow .grow { flex: 1; min-width: 0; }
+.hrow .t { font-size: 16px; font-weight: 500; display: block; text-align: left; width: 100%; }
+.hrow .m { font-size: 13px; color: var(--muted); }
 .week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; margin-top: 12px; max-width: 280px; }
 .wday { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; min-height: 44px; justify-content: center; }
 .wday i { width: 12px; height: 12px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 1.5px var(--faint); transition: background .2s, box-shadow .2s; }
@@ -397,6 +397,9 @@ details.subj .inner { padding: 0 0 16px 20px; }
 .plan-s .grow { flex: 1; min-width: 0; }
 .plan-s .f { color: var(--muted); font-size: 13px; }
 .plan-s .dot { transform: translateY(-1px); }
+.note-box .switch.crunch { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); align-items: flex-start; font-size: 14px; }
+.ai-mark { display: inline-block; width: 12px; height: 12px; margin-left: 6px; color: var(--accent); vertical-align: -1px; }
+.test-row .warn { color: var(--warn); }
 .usage { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 /* dialog i toast */
@@ -598,9 +601,13 @@ function renderTitle() {
     h = P.capitalize(P.MONTHS[m - 1]);
     p = String(y);
   } else if (ui.view === 'study') {
-    const n = P.upcomingTests(state, today).length;
+    const up = P.upcomingTests(state, today);
+    const ex = up.filter((e) => e.kind === 'exam').length;
+    const qz = up.length - ex;
     h = 'Nauka';
-    p = n ? n + ' ' + P.plural(n, 'nadchodzący sprawdzian', 'nadchodzące sprawdziany', 'nadchodzących sprawdzianów') : 'Sprawdziany i plan nauki';
+    p = up.length
+      ? 'Nadchodzące: ' + [ex ? ex + ' ' + P.plural(ex, 'sprawdzian', 'sprawdziany', 'sprawdzianów') : '', qz ? qz + ' ' + P.plural(qz, 'kartkówka', 'kartkówki', 'kartkówek') : ''].filter(Boolean).join(', ')
+      : 'Sprawdziany i plan nauki';
   } else {
     const mon = P.startOfWeek(today);
     h = 'Nawyki';
@@ -644,9 +651,9 @@ function renderDay(anim) {
     const ev = o.ev;
     const c = colorOf(ev);
     const top = o.startMin * PXM;
-    const height = Math.max(22, (o.endMin - o.startMin) * PXM - 2);
+    const height = Math.max(22, (o.endMin - o.startMin) * PXM - 3);
     const left = (o.col / o.cols) * 100;
-    const width = 100 / o.cols;
+    const width = (100 * (o.span || 1)) / o.cols;
     const compact = height < 40;
     const done = ev.kind === 'habit' ? P.isHabitDone(ev, d) : ev.kind === 'study' && ev.done;
     const time = P.toHHMM(o.startMin) + '–' + P.toHHMM(o.endMin);
@@ -770,6 +777,7 @@ function renderStudy() {
         <div class="m">${esc(P.KIND_LABELS[e.kind])}${subjName(e) && e.title ? ' · ' + esc(e.title) : ''} · ${esc(P.formatDateLong(e.date))}</div>
         <div class="bar" style="--c:${c}"><span class="plan" style="width:${plannedPct * 100}%"></span><span style="width:${pr.pct * 100}%"></span></div>
         <div class="m num">${P.formatDuration(pr.done)} z ${P.formatDuration(pr.required)}${pr.planned ? ' · w planie ' + P.formatDuration(pr.planned) : ''}</div>
+        ${n > 0 && pr.required - pr.done - pr.planned >= 5 ? `<div class="m warn">Brakuje ${P.formatDuration(pr.required - pr.done - pr.planned)} w planie${pr.planned ? ' — za mało wolnego czasu?' : ''}</div>` : ''}
       </div>
     </button>`;
   };
@@ -801,7 +809,7 @@ function renderHabits() {
     const schedToday = P.occursOn(h, today);
     const days = h.repeat.days.length === 7 ? 'codziennie' : h.repeat.days.map((d) => P.WEEKDAYS_SHORT[d]).join(', ');
     const time = h.allDay ? '' : ' · ' + h.start;
-    return `<div class="habit">
+    return `<div class="hrow">
       ${schedToday ? chk(P.isHabitDone(h, today), h.id, today, 'lg', c) : `<span class="chk lg" style="opacity:.25" title="Dziś wolne"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.25" stroke-dasharray="2 3"/></svg></span>`}
       <div class="grow">
         <button class="t" data-action="open-event" data-id="${h.id}" data-date="${today}">${esc(evTitle(h))}</button>
@@ -1233,8 +1241,8 @@ async function deleteEvent(ev, occurrence) {
  * ===================================================================== */
 function openPlan() {
   const now = new Date();
-  const draft = P.planStudy(state, now);
-  ui.plan = { now, draft, sessions: draft.sessions, source: 'algo', rationale: '', rejected: [], aiError: '', busy: false };
+  ui.plan = { now, crunch: false, busy: false };
+  resetPlan(false);
   openSheet('<div id="planRoot"></div>', (root) => {
     renderPlan(root);
     root.addEventListener('click', async (e) => {
@@ -1242,71 +1250,91 @@ function openPlan() {
       if (act === 'cancel') closeSheet();
       if (act === 'apply') applyPlanNow();
       if (act === 'ai') refineWithAI(root);
-      if (act === 'reset') { Object.assign(ui.plan, { sessions: draft.sessions, source: 'algo', rationale: '', rejected: [], aiError: '' }); renderPlan(root); }
+      if (act === 'reset') { resetPlan(ui.plan.crunch); renderPlan(root); }
       if (act === 'settings') { closeSheet(); setTimeout(openSettings, 320); }
+    });
+    root.addEventListener('change', (e) => {
+      if (e.target.name === 'crunch') { resetPlan(e.target.checked); renderPlan(root); }
     });
     root.addEventListener('input', (e) => { if (e.target.name === 'aiNote') storage.setNote(e.target.value); });
   }, () => { ui.plan = null; });
 }
 
+/** Plan z algorytmu (w zwykłym trybie albo „więcej czasu”). */
+function resetPlan(crunch) {
+  const p = ui.plan;
+  const draft = P.planStudy(state, p.now, { crunch });
+  Object.assign(p, { crunch, draft, current: draft, source: 'algo', rationale: '', rejected: [], aiCount: 0, aiError: '' });
+}
+
 function renderPlan(root) {
   const p = ui.plan;
   const box = $('#planRoot', root);
-  const sessions = p.sessions;
+  const { sessions, cuts, stats } = p.current;
   const total = sessions.reduce((s, x) => s + x.minutes, 0);
   const byDay = new Map();
   for (const s of sessions) { if (!byDay.has(s.date)) byDay.set(s.date, []); byDay.get(s.date).push(s); }
   const hasKey = !!storage.getKey();
-  const shortfalls = p.source === 'ai'
-    ? p.draft.exams.map((x) => {
-      const got = sessions.filter((s) => s.examId === x.id).reduce((a, s) => a + s.minutes, 0);
-      const ex = state.events.find((e) => e.id === x.id);
-      return got + 5 < x.need ? `${subjName(ex) || ex.title}: ${P.formatDuration(got)} z ${P.formatDuration(x.need)}` : null;
-    }).filter(Boolean)
-    : [];
   const daysCount = byDay.size;
+  const nothingToDo = !p.draft.exams.length;
 
   let body;
-  if (!p.draft.exams.length) {
-    body = `<p class="muted" style="margin:16px 0 8px">Nie ma czego planować — wszystkie nadchodzące sprawdziany (do 30 dni) mają już wystarczająco nauki${state.events.some((e) => P.isTest(e) && e.date > todayISO()) ? '' : ' albo nie ma żadnych sprawdzianów'}.</p>`;
+  if (nothingToDo) {
+    body = `<p class="muted" style="margin:16px 0 8px">Nie ma czego planować — ${state.events.some((e) => P.isTest(e) && e.date > todayISO())
+      ? 'nadchodzące sprawdziany (do 30 dni) mają już zaplanowane lub zrobione wystarczająco nauki' : 'nie masz nadchodzących sprawdzianów'}.</p>`;
   } else if (!sessions.length) {
-    body = `<p class="muted" style="margin:16px 0">Nie znalazłem wolnych okien przed sprawdzianami. Sprawdź okno nauki i limit dzienny w ustawieniach.</p>
+    body = `<p class="muted" style="margin:16px 0">Przed sprawdzianami nie ma wolnego czasu w oknie nauki. ${p.crunch ? 'Poszerz okno nauki lub limit dzienny w ustawieniach.' : 'Włącz „Wyciśnij więcej czasu” albo poszerz okno nauki w ustawieniach.'}</p>
       <button class="btn" data-act="settings">Otwórz ustawienia</button>`;
   } else {
     body = [...byDay.entries()].map(([date, list]) => `
       <div class="plan-day"><h4>${esc(P.capitalize(P.formatDateLong(date)))}<span>${P.formatDuration(list.reduce((a, s) => a + s.minutes, 0))}</span></h4>
       ${list.map((s) => {
         const ex = state.events.find((e) => e.id === s.examId) || {};
+        const mark = p.source === 'ai' && s.source === 'ai' ? `<svg class="ico ai-mark" aria-label="od AI"><use href="#i-sparkle"/></svg>` : '';
         return `<div class="plan-s"><span class="time">${s.start}–${s.end}</span><span class="dot" style="--c:${colorOf(ex)}"></span>
-          <span class="grow"><div>${esc(subjName(ex) || ex.title || 'Nauka')}</div><div class="f">${esc(s.focus || '')}</div></span></div>`;
+          <span class="grow"><div>${esc(subjName(ex) || ex.title || 'Nauka')} <span class="f num">· ${s.minutes} min</span>${mark}</div><div class="f">${esc(s.focus || '')}</div></span></div>`;
       }).join('')}</div>`).join('');
   }
 
-  const cuts = p.source === 'algo' && p.draft.cuts.length
-    ? `<div class="note-box"><b>Nie wszystko się zmieściło</b>${p.draft.cuts.map((c) => `<div class="small" style="margin-top:4px">${esc(c.message)}</div>`).join('')}</div>` : '';
+  // Podsumowanie braków + przełącznik „więcej czasu”.
+  const crunchSwitch = `<label class="switch crunch"><span>Wyciśnij więcej czasu<span class="hint" style="display:block;margin-top:2px">Bez przerw wokół zajęć, okna już od 20 min, nauka do godziny dłużej i limit +1 h. Tylko w tym planie.</span></span>
+      <input type="checkbox" name="crunch" ${p.crunch ? 'checked' : ''} ${p.busy ? 'disabled' : ''}></label>`;
+  let shortBox = '';
+  if (!nothingToDo && cuts.length) {
+    const whys = [...new Set(cuts.map((c) => P.capitalize(c.why) + '.'))];
+    shortBox = `<div class="note-box"><b>Brakuje ${P.formatDuration(stats.missing)} nauki</b>
+      <div class="small" style="margin-top:4px">${cuts.map((c) => `${esc(c.subject)} <span class="num" style="color:var(--warn)">−${P.formatDuration(c.missingMinutes)}</span>`).join(' · ')}</div>
+      ${whys.map((w) => `<div class="small muted" style="margin-top:4px">${esc(w)}</div>`).join('')}
+      ${crunchSwitch}</div>`;
+  } else if (p.crunch) {
+    shortBox = `<div class="note-box ai"><b>Wszystko się mieści</b>${crunchSwitch}</div>`;
+  }
+
+  const algoAdded = sessions.filter((s) => s.source === 'algo').length;
   const aiBox = p.source === 'ai'
     ? `<div class="note-box ai"><b>Dopracowane przez AI</b>${esc(p.rationale || 'Plan poprawiony przez model.')}
+        <div class="small muted" style="margin-top:4px">${p.aiCount} ${P.plural(p.aiCount, 'sesja', 'sesje', 'sesji')} od AI${algoAdded ? ` · ${algoAdded} ${P.plural(algoAdded, 'dołożył', 'dołożył', 'dołożył')} algorytm w wolnych miejscach` : ''}.</div>
         ${p.rejected.length ? `<div class="small muted" style="margin-top:4px">Odrzucono ${p.rejected.length} ${P.plural(p.rejected.length, 'sesję', 'sesje', 'sesji')} niezgodnych z regułami (${esc([...new Set(p.rejected.map((r) => r.reason))].join(', '))}).</div>` : ''}
-        ${shortfalls.length ? `<div class="small muted" style="margin-top:4px">Mniej niż potrzeba: ${esc(shortfalls.join('; '))}.</div>` : ''}
         <button class="btn ghost" style="margin-left:-10px;min-height:36px" data-act="reset">Wróć do planu z algorytmu</button></div>` : '';
   const aiErr = p.aiError ? `<div class="note-box"><b>AI nie pomogło</b>${esc(p.aiError)}</div>` : '';
 
-  const aiSection = p.draft.exams.length && sessions.length !== undefined
+  const aiSection = !nothingToDo
     ? (hasKey
       ? `<div class="field" style="border-bottom:0;padding-top:20px">
           <label for="aiNote">Uwagi dla AI (opcjonalnie)</label>
-          <textarea class="input boxed" id="aiNote" name="aiNote" rows="2" maxlength="500" placeholder="np. w środy mam trening, nie ucz mnie po 20">${esc(storage.getNote())}</textarea>
+          <textarea class="input boxed" id="aiNote" name="aiNote" rows="2" maxlength="500" placeholder="np. w środy mam trening, nie ucz mnie po 20; najpierw matma">${esc(storage.getNote())}</textarea>
           <div style="display:flex;align-items:center;gap:12px;margin-top:10px">
-            <button class="btn" data-act="ai" ${p.busy ? 'disabled' : ''}>${p.busy ? '<span class="spin"></span>Dopracowuję…' : icon('sparkle', 'sm') + 'Dopracuj z AI'}</button>
+            <button class="btn" data-act="ai" ${p.busy || !sessions.length && !cuts.length ? 'disabled' : ''}>${p.busy ? '<span class="spin"></span>Dopracowuję…' : icon('sparkle', 'sm') + 'Dopracuj z AI'}</button>
             <span class="usage">AI: ${storage.usageToday()}/${AI_DAILY} dziś</span>
-          </div></div>`
+          </div>
+          <p class="hint">AI może przestawić sesje i tematy. Każda sesja jest sprawdzana, a puste miejsca uzupełnia algorytm — plan nie wyjdzie gorszy.</p></div>`
       : `<p class="hint" style="margin-top:16px">Plan powstał lokalnie, bez internetu. Aby dopracować go z AI, dodaj klucz OpenRouter w <button class="btn ghost" style="min-height:28px;padding:0 2px;font-size:inherit" data-act="settings">ustawieniach</button>.</p>`)
     : '';
 
   box.innerHTML = `
     <h2>Plan nauki</h2>
     <p class="sub">${sessions.length ? `${sessions.length} ${P.plural(sessions.length, 'sesja', 'sesje', 'sesji')} · ${P.formatDuration(total)} · ${daysCount} ${P.plural(daysCount, 'dzień', 'dni', 'dni')}` : 'Podgląd przed dodaniem do kalendarza'}</p>
-    ${aiErr}${aiBox}${cuts}${body}${aiSection}
+    ${aiErr}${aiBox}${shortBox}${body}${aiSection}
     <div class="sheet-foot"><span class="spacer"></span>
       <button class="btn" data-act="cancel">Anuluj</button>
       <button class="btn primary" data-act="apply" ${sessions.length && !p.busy ? '' : 'disabled'}>Dodaj do kalendarza</button>
@@ -1316,10 +1344,11 @@ function renderPlan(root) {
 function applyPlanNow() {
   const p = ui.plan;
   const before = snapshot();
+  const list = p.current.sessions;
   const replaced = state.events.filter((e) => e.kind === 'study' && e.auto && !e.done && e.date >= todayISO()).length;
-  commit(P.applyPlan(state, p.sessions, new Date()));
+  commit(P.applyPlan(state, list, new Date()));
   closeSheet();
-  undoable(`Dodano ${p.sessions.length} ${P.plural(p.sessions.length, 'sesję', 'sesje', 'sesji')}${replaced ? ` (zastąpiono ${replaced})` : ''}`, before);
+  undoable(`Dodano ${list.length} ${P.plural(list.length, 'sesję', 'sesje', 'sesji')}${replaced ? ` (zastąpiono ${replaced})` : ''}`, before);
 }
 
 /* ===================================================================== *
@@ -1405,7 +1434,9 @@ async function refineWithAI(root) {
     if (!valid.length) {
       p.aiError = 'Żadna sesja od AI nie przeszła sprawdzenia (np. poza wolnymi oknami). Zostaje plan z algorytmu.';
     } else {
-      Object.assign(p, { sessions: valid, source: 'ai', rationale: parsed.rationale, rejected });
+      // Sesje od AI zostają, a algorytm dokłada naukę tam, gdzie AI zostawiło wolne miejsce.
+      const filled = P.planStudy(state, p.now, { crunch: p.crunch, fixed: valid.map((s) => ({ ...s, source: 'ai' })) });
+      Object.assign(p, { current: filled, source: 'ai', rationale: parsed.rationale, rejected, aiCount: valid.length });
     }
   } catch (err) {
     if (!ui.plan) return;

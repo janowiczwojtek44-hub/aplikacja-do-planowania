@@ -294,7 +294,15 @@
     let clusterEnd = -1;
     const flush = () => {
       const cols = colEnds.length;
-      for (const it of cluster) it.cols = cols;
+      for (const it of cluster) {
+        it.cols = cols;
+        // Blok rozciąga się w prawo, jeśli kolejne kolumny są wolne w jego czasie.
+        it.span = 1;
+        for (let c = it.col + 1; c < cols; c++) {
+          if (cluster.some((o) => o.col === c && o.startMin < it.endMin && it.startMin < o.endMin)) break;
+          it.span++;
+        }
+      }
       out.push(...cluster);
       cluster = [];
       colEnds = [];
@@ -389,16 +397,39 @@
     return ev.kind === 'study' && ev.auto && !ev.done && ev.date >= today;
   }
 
+  /** Ustawienia trybu „Wyciśnij więcej czasu”: bez buforów, okna od 20 min, nauka do 1 h dłużej, limit +1 h. */
+  const CRUNCH = { extraMinutes: 60, latest: 23 * 60 + 30, minWindow: 20, maxBreak: 5 };
+
+  /** Ustawienia faktycznie użyte przez planer (z uwzględnieniem trybu „więcej czasu”). */
+  function effectiveSettings(settings, crunch) {
+    const s = settings || DEFAULT_SETTINGS;
+    if (!crunch) return { ...s, minWindow: MIN_WINDOW, crunch: false };
+    const ext = (w) => {
+      const end = toMin(w.end);
+      return { start: w.start, end: toHHMM(Math.max(end, Math.min(CRUNCH.latest, end + CRUNCH.extraMinutes))) };
+    };
+    return {
+      ...s,
+      studyWindow: { weekday: ext(s.studyWindow.weekday), weekend: ext(s.studyWindow.weekend) },
+      bufferMin: 0,
+      breakMin: Math.min(s.breakMin, CRUNCH.maxBreak),
+      dailyLimit: s.dailyLimit + CRUNCH.extraMinutes,
+      minWindow: CRUNCH.minWindow,
+      crunch: true,
+    };
+  }
+
   /**
    * Oblicza wolne okna od dziś do ostatniego sprawdzianu (maks. 30 dni).
    * Odejmuje wydarzenia z godziną, nawyki, zrobione i ręczne sesje (z buforem),
-   * uwzględnia okno nauki, bieżącą godzinę dziś i odrzuca okna < 30 min.
+   * uwzględnia okno nauki, bieżącą godzinę dziś i odrzuca okna < 30 min (w trybie „więcej czasu” < 20 min).
    *
-   * @returns {{ days: Array<{date, windows:[{start,end}], used:number, capacity:number}>, from, to }}
+   * @param {{ crunch?: boolean, to?: string }} [opts]
+   * @returns {{ days: Array<{date, windows:[{start,end}], used:number, capacity:number}>, from, to, settings }}
    */
   function computeFreeWindows(state, now, opts) {
     opts = opts || {};
-    const settings = state.settings || DEFAULT_SETTINGS;
+    const settings = effectiveSettings(state.settings, opts.crunch);
     const today = toISO(now);
     const tests = state.events.filter((e) => isTest(e) && e.date > today);
     const lastTest = tests.reduce((m, e) => (e.date > m ? e.date : m), today);
@@ -408,9 +439,9 @@
     const from = today;
     const buffer = settings.bufferMin ?? 10;
     const days = [];
-    if (to < from) return { days, from, to };
+    if (to < from) return { days, from, to, settings };
 
-    const relevant = state.events.filter((e) => !isReplaceable(e, today) && !isTest(e) || (isTest(e) && !e.allDay));
+    const relevant = state.events.filter((e) => (!isReplaceable(e, today) && !isTest(e)) || (isTest(e) && !e.allDay));
 
     for (let d = from; d <= to; d = addDays(d, 1)) {
       const win = isWeekend(d) ? settings.studyWindow.weekend : settings.studyWindow.weekday;
@@ -430,10 +461,10 @@
         if (o.ev.allDay || !Number.isFinite(o.startMin) || !Number.isFinite(o.endMin)) continue;
         free = subtract(free, o.startMin - buffer, o.endMin + buffer);
       }
-      free = free.filter((w) => w.end - w.start >= MIN_WINDOW);
+      free = free.filter((w) => w.end - w.start >= settings.minWindow);
       days.push({ date: d, windows: free, used, capacity: Math.max(0, settings.dailyLimit - used) });
     }
-    return { days, from, to };
+    return { days, from, to, settings };
   }
 
   function subtract(windows, bs, be) {
@@ -449,39 +480,60 @@
     return out;
   }
 
+  /** Ile minut nauki realnie mieści się w dniu (okna ∩ limit dzienny). */
+  function dayFreeMinutes(day) {
+    return Math.min(day.capacity, day.windows.reduce((s, w) => s + (w.end - w.start), 0));
+  }
+
   /* ------------------------------------------------------------------ *
    * Planer lokalny
    * ------------------------------------------------------------------ */
 
   /**
    * Główny planer (działa offline).
-   * - rozkłada sesje równomiernie w dostępnych dniach,
-   * - więcej czasu przed trudniejszymi i ważniejszymi sprawdzianami (współczynnik przedmiotu),
-   * - maks. 2 sesje dziennie na jeden sprawdzian,
-   * - krótka powtórka dzień przed,
-   * - przy braku miejsca ważniejsze przedmioty wybierają okna pierwsze, mniej ważne są przycinane.
+   * 1. Każdy sprawdzian najpierw dostaje krótką powtórkę (dzień przed, a gdy się nie da — najpóźniej, jak można),
+   *    żeby żaden nie został bez nauki, gdy czasu jest mało.
+   * 2. Potem sesje regularne, rozłożone równomiernie w dostępnych dniach;
+   *    potrzebny czas rośnie z trudnością i ważnością przedmiotu.
+   * W obu krokach ważniejsze przedmioty (przy remisie: sprawdzian przed kartkówką) wybierają okna pierwsze,
+   * więc przy braku miejsca przycinane są sesje mniej ważnych. Maks. 2 sesje dziennie na sprawdzian.
    *
-   * @returns {{ sessions, cuts, windows, exams }}
+   * @param {{ crunch?: boolean, fixed?: Array<{examId,date,start,end,focus}> }} [opts]
+   *   crunch — tryb „Wyciśnij więcej czasu”; fixed — sesje już ustalone (np. od AI), które planer tylko uzupełnia.
+   * @returns {{ sessions, cuts, windows, exams, settings, stats }}
    */
-  function planStudy(state, now) {
-    const settings = state.settings || DEFAULT_SETTINGS;
+  function planStudy(state, now, opts) {
+    opts = opts || {};
     const today = toISO(now);
-    const fw = computeFreeWindows(state, now);
+    const fw = computeFreeWindows(state, now, { crunch: opts.crunch });
+    const settings = fw.settings;
     const L = settings.sessionLength;
     const brk = settings.breakMin;
 
     // Stan roboczy dni: kopie okien, pozostała pojemność, liczba sesji na sprawdzian.
     const dayMap = new Map();
+    const freeBefore = new Map(); // początkowe wolne minuty dnia (do komunikatów)
     for (const d of fw.days) {
-      dayMap.set(d.date, {
-        date: d.date,
-        windows: d.windows.map((w) => ({ ...w })),
-        capacity: d.capacity,
-        perExam: new Map(),
-      });
+      dayMap.set(d.date, { date: d.date, windows: d.windows.map((w) => ({ ...w })), capacity: d.capacity, perExam: new Map() });
+      freeBefore.set(d.date, dayFreeMinutes(d));
     }
 
-    const exams = state.events
+    // Sesje ustalone z góry (np. od AI) zajmują miejsce przed resztą planu.
+    const fixed = [];
+    const fixedMin = new Map();
+    for (const f of opts.fixed || []) {
+      const day = dayMap.get(f.date);
+      const a = toMin(f.start);
+      const b = toMin(f.end);
+      if (!day || !(b > a)) continue;
+      day.windows = subtract(day.windows, a - brk, b + brk).filter((w) => w.end - w.start >= MIN_SESSION);
+      day.capacity -= b - a;
+      day.perExam.set(f.examId, (day.perExam.get(f.examId) || 0) + 1);
+      fixedMin.set(f.examId, (fixedMin.get(f.examId) || 0) + (b - a));
+      fixed.push({ examId: f.examId, date: f.date, startMin: a, endMin: b, minutes: b - a, focus: f.focus || '', type: f.type || 'study', source: f.source || 'ai' });
+    }
+
+    const plans = state.events
       .filter((e) => isTest(e) && e.date > today && diffDays(today, e.date) <= MAX_HORIZON_DAYS)
       .map((e) => {
         const subject = subjectById(state, e.subjectId);
@@ -490,108 +542,103 @@
         const manual = state.events
           .filter((s) => s.kind === 'study' && s.examId === e.id && !s.done && !s.auto && s.date >= today)
           .reduce((sum, s) => sum + sessionMinutes(s), 0);
+        const need = Math.max(0, required - done - manual);
+        const allowed = fw.days.map((d) => d.date).filter((d) => d < e.date);
         return {
           exam: e,
           subject,
           importance: subject ? subject.importance : 3,
+          // przy tej samej ważności sprawdzian ma pierwszeństwo przed kartkówką
+          priority: (subject ? subject.importance : 3) + (e.kind === 'exam' ? 0.5 : 0),
           difficulty: (subject ? subject.difficulty : 3) + (e.difficulty || 3),
           required,
-          need: Math.max(0, required - done - manual),
+          need,
+          left: Math.max(0, need - (fixedMin.get(e.id) || 0)),
+          allowed,
+          freeBeforeExam: allowed.reduce((s, d) => s + (freeBefore.get(d) || 0), 0),
+          topics: splitTopics(e.topics),
+          placed: [],
         };
       })
-      .filter((x) => x.need > 0);
+      .filter((p) => p.need > 0);
 
-    // Kolejność: ważność ↓, termin ↑, trudność ↓. Ważniejsze wybierają okna pierwsze.
-    exams.sort(
-      (a, b) =>
-        b.importance - a.importance ||
-        a.exam.date.localeCompare(b.exam.date) ||
-        b.difficulty - a.difficulty
+    plans.sort(
+      (a, b) => b.priority - a.priority || a.exam.date.localeCompare(b.exam.date) || b.difficulty - a.difficulty
     );
 
-    const sessions = [];
-    const cuts = [];
-    const placedBefore = []; // sprawdziany, które już wybrały okna (do uzasadnienia cięć)
-
-    for (const x of exams) {
-      const e = x.exam;
-      const allowed = fw.days.map((d) => d.date).filter((d) => d < e.date);
-      if (!allowed.length) {
-        cuts.push(makeCut(x, x.need, 'nie ma już dnia przed terminem', []));
-        continue;
+    // Krok 1: krótka powtórka dla każdego sprawdzianu.
+    for (const p of plans) {
+      if (!p.allowed.length || p.left <= 0) continue;
+      const lastDay = p.allowed[p.allowed.length - 1];
+      if (fixed.some((f) => f.examId === p.exam.id && f.date === lastDay)) continue; // AI już coś dała na ostatni dzień
+      let len = Math.min(REVIEW_MIN, p.left);
+      if (p.left - len > 0 && p.left - len < MIN_SESSION) len = p.left; // nie zostawiaj ogonka < 20 min
+      len = Math.max(MIN_SESSION, Math.min(len, MAX_SESSION));
+      const r = placeInDays([...p.allowed].reverse(), len, p.exam.id, true);
+      if (r) {
+        r.type = 'review';
+        r.focus = 'Powtórka całości' + (p.topics.length ? ': ' + p.topics.slice(0, 3).join(', ') : '');
+        p.placed.push(r);
+        p.left -= r.minutes;
       }
-      const topics = splitTopics(e.topics);
-      let remaining = x.need;
-      let placedMin = 0;
-      const mine = [];
-
-      // 1) Krótka powtórka dzień przed (lub najpóźniej, jak się da).
-      let reviewLen = Math.min(REVIEW_MIN, remaining);
-      let regular = remaining - reviewLen;
-      if (regular > 0 && regular < MIN_SESSION) {
-        reviewLen += regular;
-        regular = 0;
-      }
-      if (reviewLen < MIN_SESSION) reviewLen = MIN_SESSION; // minimalna sensowna sesja
-      const reviewDays = [...allowed].reverse();
-      const review = placeInDays(reviewDays, reviewLen, e.id, true);
-      if (review) {
-        review.focus = 'Powtórka całości' + (topics.length ? ': ' + topics.slice(0, 3).join(', ') : '');
-        review.type = 'review';
-        mine.push(review);
-        placedMin += review.minutes;
-      }
-
-      // 2) Sesje regularne rozłożone równomiernie.
-      const regularDays = allowed.length > 1 ? allowed.slice(0, -1) : allowed;
-      if (regular > 0) {
-        const n = Math.ceil(regular / L);
-        const size = Math.min(L, Math.max(MIN_SESSION, Math.ceil(regular / n / 5) * 5));
-        const sizes = [];
-        let left = regular;
-        for (let i = 0; i < n; i++) {
-          const s = Math.min(size, left);
-          if (s <= 0) break;
-          sizes.push(Math.max(MIN_SESSION, s));
-          left -= s;
-        }
-        sizes.forEach((sz, i) => {
-          const ideal = Math.min(regularDays.length - 1, Math.floor(((i + 0.5) * regularDays.length) / sizes.length));
-          const order = orderAround(regularDays, ideal);
-          let s = placeInDays(order, sz, e.id, false);
-          if (!s) s = placeInDays(order, sz, e.id, true); // druga próba: krótsza sesja w mniejszym oknie
-          if (!s && review) s = placeInDays([allowed[allowed.length - 1]], sz, e.id, true);
-          if (s) {
-            s.type = 'study';
-            mine.push(s);
-            placedMin += s.minutes;
-          }
-        });
-      }
-
-      // Tematy przydzielamy chronologicznie.
-      mine.sort((a, b) => a.date.localeCompare(b.date) || a.startMin - b.startMin);
-      let t = 0;
-      for (const s of mine) {
-        if (s.type === 'review') continue;
-        s.focus = topics.length ? topics[t++ % topics.length] : 'Nauka: ' + (e.title || 'sprawdzian');
-      }
-      sessions.push(...mine);
-
-      const missing = x.need - placedMin;
-      if (missing >= 5) {
-        const competitors = placedBefore.filter((p) => p.importance > x.importance && p.exam.date <= addDays(e.date, 7));
-        cuts.push(makeCut(x, missing, competitors.length ? 'priority' : 'time', competitors));
-      }
-      placedBefore.push(x);
     }
 
+    // Krok 2: sesje regularne, rozłożone równomiernie.
+    for (const p of plans) {
+      if (!p.allowed.length || p.left < 5) continue;
+      const regularDays = p.allowed.length > 1 ? p.allowed.slice(0, -1) : p.allowed;
+      const n = Math.ceil(p.left / L);
+      const size = Math.min(L, Math.max(MIN_SESSION, Math.ceil(p.left / n / 5) * 5));
+      const sizes = [];
+      let rest = p.left;
+      for (let i = 0; i < n && rest > 0; i++) {
+        const s = Math.min(size, rest);
+        sizes.push(Math.max(MIN_SESSION, s));
+        rest -= s;
+      }
+      sizes.forEach((sz, i) => {
+        const ideal = Math.min(regularDays.length - 1, Math.floor(((i + 0.5) * regularDays.length) / sizes.length));
+        const order = orderAround(regularDays, ideal);
+        let s = placeInDays(order, sz, p.exam.id, false);
+        if (!s) s = placeInDays(order, sz, p.exam.id, true); // krótsza sesja w mniejszym oknie
+        if (!s) s = placeInDays([...p.allowed].reverse(), sz, p.exam.id, true); // ostatnia szansa: dzień przed
+        if (s) {
+          s.type = 'study';
+          p.placed.push(s);
+          p.left -= s.minutes;
+        }
+      });
+      // Tematy przydzielamy chronologicznie.
+      p.placed.sort((a, b) => a.date.localeCompare(b.date) || a.startMin - b.startMin);
+      let t = 0;
+      for (const s of p.placed) {
+        if (s.type === 'review') continue;
+        s.focus = p.topics.length ? p.topics[t++ % p.topics.length] : 'Nauka: ' + (p.exam.title || 'sprawdzian');
+      }
+    }
+
+    // Co się nie zmieściło i dlaczego.
+    const cuts = [];
+    for (const p of plans) {
+      const missing = p.left;
+      if (missing < 5) continue;
+      const competitors = plans.filter(
+        (q) => q !== p && q.priority > p.priority && q.placed.length && q.placed.some((s) => s.date < p.exam.date)
+      );
+      cuts.push(makeCut(p, missing, !p.allowed.length ? 'none' : competitors.length ? 'priority' : 'time', competitors));
+    }
+
+    const sessions = [...fixed, ...plans.flatMap((p) => p.placed.map((s) => ({ ...s, source: 'algo' })))];
     sessions.sort((a, b) => a.date.localeCompare(b.date) || a.startMin - b.startMin);
+    const needTotal = plans.reduce((s, p) => s + p.need, 0);
+    const placedTotal = sessions.reduce((s, x) => s + x.minutes, 0);
     return {
       sessions: sessions.map(finalizeSession),
       cuts,
       windows: fw,
-      exams: exams.map((x) => ({ id: x.exam.id, need: x.need, required: x.required })),
+      settings,
+      exams: plans.map((p) => ({ id: p.exam.id, need: p.need, required: p.required, freeBeforeExam: p.freeBeforeExam })),
+      stats: { need: needTotal, placed: placedTotal, missing: cuts.reduce((s, c) => s + c.missingMinutes, 0) },
     };
 
     /** Szuka miejsca w kolejnych dniach; zwraca sesję albo null. */
@@ -629,22 +676,30 @@
     }
   }
 
-  function makeCut(x, missing, reason, competitors) {
-    const name = x.subject ? x.subject.name : x.exam.title || 'sprawdzian';
+  function makeCut(p, missing, reason, competitors) {
+    const name = p.subject ? p.subject.name : p.exam.title || 'sprawdzian';
     let why;
     if (reason === 'priority') {
-      const names = [...new Set(competitors.map((c) => (c.subject ? c.subject.name : c.exam.title)))].join(', ');
-      why = 'brakło wolnych okien, a pierwszeństwo dostały ważniejsze przedmioty (' + names + ')';
+      const nameOf = (c) => (c.subject ? c.subject.name : c.exam.title);
+      const more = competitors.filter((c) => c.importance > p.importance);
+      why = more.length
+        ? 'wolnego czasu było mało, a pierwszeństwo dostały ważniejsze przedmioty: ' + [...new Set(more.map(nameOf))].join(', ')
+        : 'wolnego czasu było mało, a pierwszeństwo dostał sprawdzian (przed kartkówką): ' + [...new Set(competitors.map(nameOf))].join(', ');
     } else if (reason === 'time') {
-      why = 'przed terminem brakuje wolnego czasu w oknie nauki lub limicie dziennym';
-    } else why = reason;
+      why = p.freeBeforeExam > 0
+        ? 'przed terminem masz łącznie tylko ' + formatDuration(p.freeBeforeExam) + ' wolnego czasu na naukę'
+        : 'przed terminem nie ma już wolnego czasu w oknie nauki';
+    } else {
+      why = 'nie ma już dnia przed terminem';
+    }
     return {
-      examId: x.exam.id,
+      examId: p.exam.id,
       subject: name,
-      title: x.exam.title,
+      title: p.exam.title,
       missingMinutes: Math.round(missing),
-      reason: reason === 'priority' || reason === 'time' ? reason : 'none',
-      message: name + ': krócej o ' + formatDuration(missing) + ' — ' + why + '.',
+      reason,
+      why,
+      message: name + ': brakuje ' + formatDuration(missing) + ' — ' + why + '.',
     };
   }
 
@@ -657,6 +712,7 @@
       minutes: s.endMin - s.startMin,
       focus: s.focus || '',
       type: s.type || 'study',
+      source: s.source || 'algo',
     };
   }
 
@@ -947,7 +1003,7 @@
   /** Buduje wiadomości dla modelu na podstawie planu z algorytmu i wolnych okien. */
   function buildAiMessages(state, now, draft, note) {
     const today = toISO(now);
-    const s = state.settings;
+    const s = draft.settings || state.settings;
     const fw = draft.windows;
     const exams = state.events
       .filter((e) => isTest(e) && e.date > today && diffDays(today, e.date) <= MAX_HORIZON_DAYS)
@@ -959,10 +1015,14 @@
           kind: KIND_LABELS[e.kind],
           title: e.title,
           subject: subj ? subj.name : null,
+          subjectImportance1to5: subj ? subj.importance : 3,
+          subjectDifficulty1to5: subj ? subj.difficulty : 3,
           date: e.date,
-          difficulty: e.difficulty,
+          daysLeft: diffDays(today, e.date),
+          examDifficulty1to5: e.difficulty,
           topics: splitTopics(e.topics),
           minutesStillNeeded: info ? info.need : 0,
+          freeMinutesBeforeExam: info ? info.freeBeforeExam : 0,
         };
       });
     const payload = {
@@ -980,18 +1040,25 @@
         .filter((d) => d.windows.length && d.capacity > 0)
         .map((d) => ({ date: d.date, remainingDailyMinutes: d.capacity, windows: d.windows.map((w) => toHHMM(w.start) + '-' + toHHMM(w.end)) })),
       draftPlan: draft.sessions.map(({ examId, date, start, end, focus }) => ({ examId, date, start, end, focus })),
+      draftShortfalls: draft.cuts.map((c) => ({ examId: c.examId, missingMinutes: c.missingMinutes })),
       userNote: (note || '').slice(0, 500),
     };
     const system = [
-      'Jesteś asystentem planującym naukę ucznia. Poprawiasz gotowy plan (draftPlan) tak, by był rozsądniejszy.',
-      'Zasady bezwzględne:',
+      'Jesteś asystentem planującym naukę ucznia. Dostajesz gotowy plan z algorytmu (draftPlan) i masz go ulepszyć.',
+      'Zasady bezwzględne (sesje, które je łamią, zostaną odrzucone):',
       '- każda sesja musi w całości mieścić się w jednym z freeWindows danego dnia,',
       '- sesje nie mogą się nakładać, zostaw przerwę breakBetweenSessionsMinutes,',
       '- sesja musi być przed datą sprawdzianu (date < exam.date), trwać 20–120 minut,',
       '- suma minut w dniu nie może przekroczyć remainingDailyMinutes,',
-      '- maks. 2 sesje dziennie na jeden sprawdzian, krótka powtórka dzień przed sprawdzianem,',
-      '- ważniejsze (importance) i trudniejsze przedmioty mają pierwszeństwo, gdy brakuje czasu,',
-      '- uwzględnij uwagę ucznia (userNote), jeśli jest.',
+      '- maks. 2 sesje dziennie na jeden sprawdzian.',
+      'Jak układać dobry plan:',
+      '- najpierw każdy sprawdzian dostaje choć jedną sesję (min. 20 min), najlepiej krótką powtórkę dzień przed,',
+      '- dopiero potem więcej czasu dla ważniejszych (subjectImportance1to5), trudniejszych i bliższych sprawdzianów; sprawdzian jest ważniejszy niż kartkówka,',
+      '- gdy czasu brakuje (draftShortfalls), wykorzystaj wszystkie wolne okna — nie zostawiaj ich pustych; możesz skracać sesje do 20–30 min,',
+      '- trudny materiał wcześniej w dniu, powtórki później; nie ucz się tego samego przedmiotu 2 razy pod rząd, jeśli jest alternatywa,',
+      '- focus: konkretny temat z topics (do 60 znaków), bez powtarzania nazwy przedmiotu; dla ostatniej sesji przed sprawdzianem: powtórka całości,',
+      '- uwaga ucznia (userNote) ma pierwszeństwo przed powyższymi wskazówkami (ale nie przed zasadami bezwzględnymi),',
+      '- jeśli draftPlan jest już dobry, zwróć go z drobnymi poprawkami zamiast wymyślać od zera.',
       'Używaj tylko examId z listy exams. Godziny w formacie HH:MM, daty YYYY-MM-DD.',
       'Odpowiedz WYŁĄCZNIE jednym obiektem JSON bez komentarzy i bez ```:',
       '{"sessions":[{"examId":"...","date":"YYYY-MM-DD","start":"HH:MM","end":"HH:MM","focus":"czego się uczyć"}],"rationale":"1–2 zdania po polsku, co zmieniłeś i dlaczego"}',
@@ -1155,7 +1222,7 @@
     uid, emptyState, normalizeState, normalizeEvent,
     occursOn, occurrencesOn, expandRange, skipOccurrence, layoutDay,
     subjectById, subjectFactor, studyHint, requiredMinutes, isTest, sessionMinutes, doneMinutes, examProgress, upcomingTests,
-    computeFreeWindows, planStudy, validateSessions, applyPlan, splitTopics,
+    effectiveSettings, computeFreeWindows, planStudy, validateSessions, applyPlan, splitTopics,
     isHabitDone, toggleHabit, habitStreak, habitWeek, daySummary,
     toICS, buildAiMessages, parseAiJson, readAiPlan, aiErrorMessage,
     sampleState, mergeExternalExams,

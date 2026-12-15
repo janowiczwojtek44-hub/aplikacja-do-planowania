@@ -3,7 +3,7 @@
  * - czcionki Google: najpierw pamięć podręczna,
  * - zapytania do OpenRouter nigdy nie są buforowane.
  */
-const VERSION = 'planer-v2';
+const VERSION = 'planer-v3';
 const APP_SHELL = ['./', './index.html', './planner.js', './manifest.json', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {

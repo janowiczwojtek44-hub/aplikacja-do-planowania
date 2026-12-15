@@ -58,6 +58,16 @@ test('układ dnia: nakładające się bloki dostają osobne kolumny', () => {
   assert.notEqual(by.a.col, by.b.col);
   assert.equal(by.c.cols, 1);
   assert.equal(by.c.col, 0);
+  // Długi blok obok krótkiego: rozciąga się, gdy sąsiednia kolumna jest wolna w jego czasie.
+  const wide = Object.fromEntries(P.layoutDay([
+    { id: 'judo', startMin: 1100, endMin: 1260 },
+    { id: 'tel', startMin: 1230, endMin: 1250 },
+    { id: 'x', startMin: 1100, endMin: 1130 },
+  ]).map((o) => [o.id, o]));
+  assert.equal(wide.judo.cols, 2);
+  assert.equal(wide.x.span, 1);
+  assert.equal(wide.tel.col, 1);
+  assert.equal(P.layoutDay([{ id: 'a', startMin: 600, endMin: 700 }])[0].span, 1);
 });
 
 /* ---------------- wolne okna ---------------- */
@@ -354,4 +364,65 @@ test('przykładowe dane i podsumowanie dnia', () => {
   assert.ok(sum.text.length > 5);
   const empty = P.daySummary(P.emptyState(), TODAY, NOW);
   assert.match(empty.text, /Wolny dzień/);
+});
+
+/* ---------------- ciasny dzień: kilka testów jutro, mało czasu ---------------- */
+
+function crunchDay() {
+  // Odtworzenie prawdziwego dnia: 15:25, nawyki 16–17, 18:20–21:00, 21:15–22:15, trzy testy jutro.
+  const now = new Date(2026, 11, 15, 15, 25);
+  const st = baseState();
+  st.subjects.push({ id: 'ang', name: 'Angielski', color: '#c4a061', importance: 3, difficulty: 3 }, { id: 'geo', name: 'Geografia', color: '#5f9e9c', importance: 3, difficulty: 3 });
+  const daily = { days: [0, 1, 2, 3, 4, 5, 6] };
+  st.events = [
+    ev({ id: 'h1', kind: 'habit', title: 'Czas dla Karoliny', date: '2026-12-01', start: '16:00', end: '17:00', repeat: daily }),
+    ev({ id: 'h2', kind: 'habit', title: 'Trening judo', date: '2026-12-01', start: '18:20', end: '21:00', repeat: { days: [1, 3] } }),
+    ev({ id: 'h3', kind: 'habit', title: 'Higiena', date: '2026-12-01', start: '21:15', end: '22:15', repeat: daily }),
+    exam('e1', 'ang', '2026-12-16', 80),
+    ev({ id: 'q1', kind: 'quiz', title: 'Geografia', subjectId: 'geo', date: '2026-12-16', allDay: true, difficulty: 1, studyMinutes: 60 }),
+    ev({ id: 'q2', kind: 'quiz', title: 'Chemia', subjectId: null, date: '2026-12-16', allDay: true, difficulty: 1, studyMinutes: 60 }),
+  ];
+  return { st, now };
+}
+
+test('ciasny dzień: każdy test dostaje najpierw powtórkę, sprawdzian ma pierwszeństwo przed kartkówką', () => {
+  const { st, now } = crunchDay();
+  const plan = P.planStudy(st, now);
+  checkPlanInvariants(st, plan, now);
+  const covered = new Set(plan.sessions.map((s) => s.examId));
+  assert.ok(covered.size >= 2, 'w jedynym oknie 17:10–18:10 mieszczą się co najmniej dwa testy');
+  assert.equal(plan.sessions[0].examId, 'e1', 'sprawdzian wybiera okno pierwszy');
+  assert.ok(plan.sessions.every((s) => s.minutes <= 30), 'w ciasnym dniu sesje są krótkie, nie jedna długa');
+  const chem = plan.cuts.find((c) => c.examId === 'q2');
+  assert.match(chem.message, /sprawdzian/);
+  assert.match(plan.cuts.find((c) => c.examId === 'e1').message, /tylko 1 h wolnego/);
+  assert.ok(plan.stats.need > plan.stats.placed);
+});
+
+test('tryb „więcej czasu”: bez buforów, okna od 20 min, dłuższe okno — wszystkie testy pokryte', () => {
+  const { st, now } = crunchDay();
+  const normal = P.planStudy(st, now);
+  const crunch = P.planStudy(st, now, { crunch: true });
+  checkPlanInvariants(st, crunch, now);
+  assert.ok(crunch.stats.placed > normal.stats.placed);
+  assert.equal(new Set(crunch.sessions.map((s) => s.examId)).size, 3);
+  const eff = P.effectiveSettings(st.settings, true);
+  assert.equal(eff.bufferMin, 0);
+  assert.equal(eff.minWindow, 20);
+  assert.equal(eff.studyWindow.weekday.end, '22:30');
+  assert.equal(eff.dailyLimit, 240);
+  // okno nie wychodzi poza 23:30
+  assert.equal(P.effectiveSettings({ ...st.settings, studyWindow: { weekday: { start: '15:00', end: '23:00' }, weekend: { start: '9:00', end: '21:00' } } }, true).studyWindow.weekday.end, '23:30');
+});
+
+test('uzupełnianie planu AI: sesje ustalone zostają, algorytm wypełnia luki', () => {
+  const { st, now } = crunchDay();
+  // AI dało tylko jedną sesję z angielskiego na całe okno
+  const ai = [{ examId: 'e1', date: '2026-12-15', start: '17:10', end: '17:40', focus: 'Słówka', source: 'ai' }];
+  const filled = P.planStudy(st, now, { fixed: ai });
+  checkPlanInvariants(st, filled, now);
+  assert.ok(filled.sessions.some((s) => s.source === 'ai' && s.start === '17:10' && s.focus === 'Słówka'));
+  const algo = filled.sessions.filter((s) => s.source === 'algo');
+  assert.ok(algo.length >= 1, 'algorytm dołożył sesję w wolnym miejscu');
+  assert.ok(algo.every((s) => s.examId !== 'e1' || s.start !== '17:10'));
 });
