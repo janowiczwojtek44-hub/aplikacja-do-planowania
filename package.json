@@ -1,0 +1,11 @@
+{
+  "name": "planer-ucznia",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimalistyczny planer czasu ucznia — statyczna aplikacja PWA (bez kroku budowania).",
+  "scripts": {
+    "test": "node --test",
+    "start": "npx --yes serve -l 8080 ."
+  },
+  "license": "MIT"
+}
